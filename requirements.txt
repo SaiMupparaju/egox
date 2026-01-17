@@ -1,0 +1,7 @@
+# Local dependencies for test script
+modal>=0.60.0
+requests>=2.28.0
+
+# Optional: for local video inspection
+# opencv-python>=4.8.0
+# imageio>=2.31.0
