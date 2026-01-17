@@ -825,6 +825,182 @@ def run_egox_inference(
 
 
 # ============================================================================
+# Run Inference on Preprocessed Data (from local EgoPriorRenderer)
+# ============================================================================
+
+@app.function(
+    image=egox_image,
+    gpu="A100-80GB",
+    volumes={MODELS_DIR: model_volume, DATA_DIR: data_volume},
+    timeout=3600,
+)
+def run_inference_preprocessed(
+    exo_video_bytes: bytes,
+    ego_prior_bytes: bytes,
+    depth_maps_bytes: dict[str, bytes],  # filename -> bytes mapping
+    video_name: str,
+    prompt: str = None,
+    camera_intrinsics: list = None,
+    camera_extrinsics: list = None,
+    ego_intrinsics: list = None,
+    ego_extrinsics: list = None,
+    seed: int = 42,
+    use_gga: bool = True,
+) -> bytes:
+    """
+    Run EgoX inference on preprocessed data created locally with EgoPriorRenderer.
+
+    Expected inputs (all created by EgoPriorRenderer):
+    - exo_video_bytes: The exocentric video (784x448, 49 frames)
+    - ego_prior_bytes: The ego_Prior.mp4 rendered video (448x448, 49 frames)
+    - depth_maps_bytes: Dict of {filename: bytes} for .npy depth maps
+    - video_name: Name for this video (used for directory structure)
+    - prompt: Optional text prompt (default provided)
+    - camera_intrinsics/extrinsics: Optional camera parameters for GGA
+    - seed: Random seed
+    - use_gga: Whether to use Geometry-Guided Attention (requires depth maps)
+
+    Returns: Generated egocentric video as bytes
+    """
+    import subprocess
+    import os
+    import tempfile
+    import numpy as np
+
+    print("=" * 60)
+    print("🎬 EgoX Inference on Preprocessed Data")
+    print("=" * 60)
+
+    # Setup directory structure matching EgoX expectations
+    # EgoX expects: depth_root = first 3 path components of exo_path
+    # And looks for depth at: {depth_root}/depth_maps/{take_name}/*.npy
+    preprocess_root = f"{DATA_DIR}/preprocessed"
+    video_dir = f"{preprocess_root}/videos/{video_name}"
+    depth_dir = f"{preprocess_root}/depth_maps/{video_name}"
+
+    os.makedirs(video_dir, exist_ok=True)
+    os.makedirs(depth_dir, exist_ok=True)
+
+    # Save exo video
+    exo_path = f"{video_dir}/exo.mp4"
+    with open(exo_path, "wb") as f:
+        f.write(exo_video_bytes)
+    print(f"📹 Saved exo video: {exo_path} ({len(exo_video_bytes) / 1024 / 1024:.2f} MB)")
+
+    # Save ego_Prior video
+    ego_prior_path = f"{video_dir}/ego_Prior.mp4"
+    with open(ego_prior_path, "wb") as f:
+        f.write(ego_prior_bytes)
+    print(f"🎥 Saved ego_Prior: {ego_prior_path} ({len(ego_prior_bytes) / 1024 / 1024:.2f} MB)")
+
+    # Save depth maps
+    print(f"🌊 Saving {len(depth_maps_bytes)} depth maps...")
+    for filename, data in depth_maps_bytes.items():
+        depth_path = f"{depth_dir}/{filename}"
+        with open(depth_path, "wb") as f:
+            f.write(data)
+
+    # Verify depth maps
+    depth_files = sorted([f for f in os.listdir(depth_dir) if f.endswith('.npy')])
+    print(f"   Saved {len(depth_files)} depth maps to {depth_dir}")
+
+    if use_gga and len(depth_files) == 0:
+        print("   ⚠️ No depth maps provided, disabling GGA")
+        use_gga = False
+
+    # Paths for inference
+    model_path = f"{MODELS_DIR}/Wan2.1-I2V-14B-480P-Diffusers"
+    lora_path = f"{MODELS_DIR}/EgoX/pytorch_lora_weights.safetensors"
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        # Build meta.json
+        default_prompt = "[Exo view]\nThird-person view of the scene.\n\n[Ego view]\nFirst-person perspective of the action."
+
+        dataset_entry = {
+            "exo_path": exo_path,
+            "ego_prior_path": ego_prior_path,
+            "prompt": prompt or default_prompt,
+        }
+
+        # Add camera parameters if provided
+        if camera_intrinsics:
+            dataset_entry["camera_intrinsics"] = camera_intrinsics
+        if camera_extrinsics:
+            dataset_entry["camera_extrinsics"] = camera_extrinsics
+        if ego_intrinsics:
+            dataset_entry["ego_intrinsics"] = ego_intrinsics
+        if ego_extrinsics:
+            dataset_entry["ego_extrinsics"] = ego_extrinsics
+
+        meta_path = f"{tmpdir}/meta.json"
+        meta_data = {"test_datasets": [dataset_entry]}
+        with open(meta_path, 'w') as f:
+            json.dump(meta_data, f, indent=2)
+
+        print(f"\n📝 Created meta.json:")
+        print(f"   exo_path: {exo_path}")
+        print(f"   ego_prior_path: {ego_prior_path}")
+        print(f"   depth_maps: {len(depth_files)} files")
+        print(f"   GGA: {use_gga}")
+
+        # Verify EgoX can find the depth maps
+        calc_depth_root = "/".join(exo_path.split('/')[:3])
+        calc_take_name = exo_path.split('/')[-2]
+        calc_depth_path = f"{calc_depth_root}/depth_maps/{calc_take_name}"
+        print(f"\n   EgoX depth lookup:")
+        print(f"      depth_root: {calc_depth_root}")
+        print(f"      take_name: {calc_take_name}")
+        print(f"      expected path: {calc_depth_path}")
+        if os.path.exists(calc_depth_path):
+            found_files = [f for f in os.listdir(calc_depth_path) if f.endswith('.npy')]
+            print(f"      ✅ Found {len(found_files)} .npy files")
+        else:
+            print(f"      ❌ Path not found!")
+
+        out_dir = f"{tmpdir}/results"
+        os.makedirs(out_dir, exist_ok=True)
+
+        # Build inference command
+        cmd = [
+            "python3", f"{REPO_DIR}/infer.py",
+            "--meta_data_file", meta_path,
+            "--model_path", model_path,
+            "--lora_path", lora_path,
+            "--lora_rank", "256",
+            "--out", out_dir,
+            "--seed", str(seed),
+            "--in_the_wild",
+        ]
+
+        if use_gga:
+            cmd.append("--use_GGA")
+
+        print(f"\n🚀 Running EgoX inference...")
+        print(f"   GGA: {use_gga}")
+        print(f"   Seed: {seed}")
+        print(f"\n" + "=" * 60)
+        print("   INFERENCE OUTPUT:")
+        print("=" * 60)
+
+        result = subprocess.run(cmd, cwd=REPO_DIR, capture_output=False, text=True)
+
+        if result.returncode != 0:
+            raise RuntimeError(f"EgoX inference failed with exit code {result.returncode}")
+
+        # Find output
+        output_files = list(Path(out_dir).glob("**/*.mp4"))
+        if not output_files:
+            all_files = list(Path(out_dir).glob("**/*"))
+            raise RuntimeError(f"No output .mp4 found. Files in {out_dir}: {all_files}")
+
+        output_path = output_files[0]
+        print(f"\n✅ Generated: {output_path}")
+
+        with open(output_path, "rb") as f:
+            return f.read()
+
+
+# ============================================================================
 # Direct Repo Test - Run exactly like the EgoX repo scripts
 # ============================================================================
 
@@ -956,6 +1132,8 @@ def main(
     # Raw video input (auto-preprocesses)
     video: str = None,
     preprocess_only: bool = False,
+    # Preprocessed data input (from local EgoPriorRenderer)
+    preprocessed_dir: str = None,
     # Preprocessed example input
     example: str = None,
     list_examples: bool = False,
@@ -974,17 +1152,26 @@ def main(
         # Test with repo's sample videos (joker, ironman, etc.):
         modal run egox_modal.py --test-repo
 
+        # Run on locally preprocessed data (from EgoPriorRenderer):
+        modal run egox_modal.py --preprocessed-dir ./my_preprocessed_video/
+
         # Process raw video (auto-preprocess + inference):
         modal run egox_modal.py --video ./my_video.mp4
-
-        # Preprocess only (save for later use):
-        modal run egox_modal.py --video ./my_video.mp4 --preprocess-only
 
         # Run on preprocessed example:
         modal run egox_modal.py --example joker
 
         # List available examples:
         modal run egox_modal.py --list-examples
+
+    Preprocessed directory structure (from EgoPriorRenderer):
+        my_preprocessed_video/
+        ├── exo.mp4           # Exocentric video (784x448, 49 frames)
+        ├── ego_Prior.mp4     # Rendered ego prior (448x448, 49 frames)
+        └── depth_maps/       # Depth maps from ViPE/MoGE
+            ├── 0000.npy
+            ├── 0001.npy
+            └── ...
     """
 
     # ==== Direct repo test - test the pipeline with repo's sample videos ====
@@ -1005,6 +1192,77 @@ def main(
         # Save output
         if not output_path:
             output_path = "./repo_test_output.mp4"
+
+        with open(output_path, "wb") as f:
+            f.write(output_bytes)
+
+        print(f"\n✅ Saved: {output_path}")
+        print(f"   Size: {len(output_bytes) / 1024 / 1024:.2f} MB")
+        return
+
+    # ==== Preprocessed data (from local EgoPriorRenderer) ====
+    if preprocessed_dir:
+        print("🔄 Checking models...")
+        download_models.remote()
+        print("✅ Models ready")
+
+        prep_path = Path(preprocessed_dir)
+        if not prep_path.exists():
+            print(f"❌ Directory not found: {preprocessed_dir}")
+            return
+
+        # Check required files
+        exo_path = prep_path / "exo.mp4"
+        ego_prior_path = prep_path / "ego_Prior.mp4"
+        depth_maps_dir = prep_path / "depth_maps"
+
+        print(f"\n📂 Loading preprocessed data from: {prep_path}")
+
+        if not exo_path.exists():
+            print(f"❌ Missing: exo.mp4")
+            return
+        if not ego_prior_path.exists():
+            print(f"❌ Missing: ego_Prior.mp4")
+            return
+
+        # Read videos
+        print(f"   📹 exo.mp4: {exo_path.stat().st_size / 1024 / 1024:.2f} MB")
+        with open(exo_path, "rb") as f:
+            exo_bytes = f.read()
+
+        print(f"   🎥 ego_Prior.mp4: {ego_prior_path.stat().st_size / 1024 / 1024:.2f} MB")
+        with open(ego_prior_path, "rb") as f:
+            ego_prior_bytes = f.read()
+
+        # Read depth maps
+        depth_maps_bytes = {}
+        if depth_maps_dir.exists():
+            npy_files = sorted(depth_maps_dir.glob("*.npy"))
+            print(f"   🌊 depth_maps/: {len(npy_files)} .npy files")
+            for npy_file in npy_files:
+                with open(npy_file, "rb") as f:
+                    depth_maps_bytes[npy_file.name] = f.read()
+        else:
+            print(f"   ⚠️  No depth_maps/ directory (GGA will be disabled)")
+
+        video_name = prep_path.name
+
+        print(f"\n🚀 Running inference on '{video_name}'...")
+        print(f"   GGA: {not no_gga and len(depth_maps_bytes) > 0}")
+        print(f"   Seed: {seed}")
+
+        output_bytes = run_inference_preprocessed.remote(
+            exo_video_bytes=exo_bytes,
+            ego_prior_bytes=ego_prior_bytes,
+            depth_maps_bytes=depth_maps_bytes,
+            video_name=video_name,
+            seed=seed,
+            use_gga=not no_gga,
+        )
+
+        # Save output
+        if not output_path:
+            output_path = f"./{video_name}_ego_output.mp4"
 
         with open(output_path, "wb") as f:
             f.write(output_bytes)

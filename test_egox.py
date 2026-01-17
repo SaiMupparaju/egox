@@ -188,6 +188,91 @@ def deploy_app(modal_file: str = "egox_modal.py"):
     return result.returncode == 0
 
 
+def run_preprocessed(
+    preprocessed_dir: str,
+    output_path: str = None,
+    seed: int = 42,
+    use_gga: bool = True,
+    modal_file: str = "egox_modal.py",
+) -> str:
+    """
+    Run inference on locally preprocessed data (from EgoPriorRenderer).
+
+    Expected directory structure:
+        preprocessed_dir/
+        ├── exo.mp4           # Exocentric video (784x448, 49 frames)
+        ├── ego_Prior.mp4     # Rendered ego prior (448x448, 49 frames)
+        └── depth_maps/       # Depth maps from ViPE/MoGE
+            ├── 0000.npy
+            └── ...
+    """
+    prep_path = Path(preprocessed_dir).resolve()
+    video_name = prep_path.name
+
+    print(f"\n{'='*60}")
+    print(f"📂 Running inference on preprocessed data")
+    print(f"📁 Directory: {prep_path}")
+    print(f"🎲 Seed:      {seed}")
+    print(f"🔧 GGA:       {'enabled' if use_gga else 'disabled'}")
+    if output_path:
+        print(f"📁 Output:    {output_path}")
+    print(f"{'='*60}")
+
+    # Verify required files
+    exo_path = prep_path / "exo.mp4"
+    ego_prior_path = prep_path / "ego_Prior.mp4"
+    depth_maps_dir = prep_path / "depth_maps"
+
+    if not exo_path.exists():
+        raise FileNotFoundError(f"Missing: {exo_path}")
+    if not ego_prior_path.exists():
+        raise FileNotFoundError(f"Missing: {ego_prior_path}")
+
+    print(f"   ✅ exo.mp4: {exo_path.stat().st_size / 1024 / 1024:.2f} MB")
+    print(f"   ✅ ego_Prior.mp4: {ego_prior_path.stat().st_size / 1024 / 1024:.2f} MB")
+
+    if depth_maps_dir.exists():
+        npy_files = list(depth_maps_dir.glob("*.npy"))
+        print(f"   ✅ depth_maps/: {len(npy_files)} .npy files")
+    else:
+        print(f"   ⚠️  No depth_maps/ directory (GGA will be disabled)")
+
+    # Build modal run command
+    cmd = [
+        "modal", "run", modal_file,
+        "--preprocessed-dir", str(prep_path),
+        "--seed", str(seed),
+    ]
+
+    if output_path:
+        cmd.extend(["--output-path", output_path])
+
+    if not use_gga:
+        cmd.append("--no-gga")
+
+    print(f"\n🚀 Running: modal run {modal_file} --preprocessed-dir ...")
+    start_time = time.time()
+
+    result = subprocess.run(cmd, capture_output=False, text=True)
+
+    elapsed = time.time() - start_time
+
+    if result.returncode != 0:
+        raise RuntimeError(f"Modal run failed with exit code {result.returncode}")
+
+    actual_output = output_path if output_path else f"./{video_name}_ego_output.mp4"
+    output_file = Path(actual_output)
+
+    if output_file.exists():
+        output_size_mb = output_file.stat().st_size / (1024 * 1024)
+        print(f"✅ Complete in {elapsed:.1f}s")
+        print(f"💾 Saved: {output_file} ({output_size_mb:.2f} MB)")
+        return str(output_file)
+    else:
+        print(f"⚠️  Output file location: {actual_output}")
+        return actual_output
+
+
 def test_repo_examples(
     output_path: str = None,
     seed: int = 42,
@@ -246,11 +331,11 @@ Examples:
     # Test with repo's sample videos (joker, ironman, etc.):
     python test_egox.py --test-repo
 
+    # Run on locally preprocessed data (from EgoPriorRenderer):
+    python test_egox.py --preprocessed-dir ./my_preprocessed_video/
+
     # Process raw video (auto-preprocess + inference):
     python test_egox.py --video ./videos/my_video.mp4
-
-    # Preprocess only (save for later):
-    python test_egox.py --video ./videos/my_video.mp4 --preprocess-only
 
     # Run on preprocessed example:
     python test_egox.py --example joker
@@ -260,6 +345,15 @@ Examples:
 
     # Deploy app first:
     python test_egox.py --deploy
+
+Preprocessed directory structure (from EgoPriorRenderer):
+    my_preprocessed_video/
+    ├── exo.mp4           # Exocentric video (784x448, 49 frames)
+    ├── ego_Prior.mp4     # Rendered ego prior (448x448, 49 frames)
+    └── depth_maps/       # Depth maps from ViPE/MoGE
+        ├── 0000.npy
+        ├── 0001.npy
+        └── ...
         """
     )
 
@@ -268,6 +362,12 @@ Examples:
         "--test-repo", "-t",
         action="store_true",
         help="Test with repo's sample videos (joker, ironman, etc.) - no preprocessing needed"
+    )
+
+    parser.add_argument(
+        "--preprocessed-dir", "-p",
+        type=str,
+        help="Path to directory with preprocessed data (exo.mp4, ego_Prior.mp4, depth_maps/)"
     )
 
     parser.add_argument(
@@ -378,6 +478,32 @@ Examples:
             sys.exit(1)
         return
 
+    # Run on locally preprocessed data (from EgoPriorRenderer)
+    if args.preprocessed_dir:
+        print(f"\n🎬 EgoX Test Script v3")
+        print(f"   Modal file: {modal_file}")
+        print(f"   Mode: Locally preprocessed data")
+
+        try:
+            output = run_preprocessed(
+                preprocessed_dir=args.preprocessed_dir,
+                output_path=args.output_path,
+                seed=args.seed,
+                use_gga=not args.no_gga,
+                modal_file=str(modal_file),
+            )
+            print(f"\n{'='*60}")
+            print("📊 Result: SUCCESS")
+            print(f"{'='*60}")
+            print(f"📁 Output: {output}")
+        except Exception as e:
+            print(f"\n{'='*60}")
+            print("📊 Result: FAILED")
+            print(f"{'='*60}")
+            print(f"❌ Error: {e}")
+            sys.exit(1)
+        return
+
     # List examples
     if args.list_examples:
         list_examples(str(modal_file))
@@ -440,7 +566,11 @@ Examples:
 
     # No input specified
     parser.print_help()
-    print("\n❌ Please specify --video <path> or --example <name>")
+    print("\n❌ Please specify one of:")
+    print("   --test-repo                    Test with repo samples")
+    print("   --preprocessed-dir <path>      Run on locally preprocessed data")
+    print("   --video <path>                 Process raw video")
+    print("   --example <name>               Run on preprocessed example")
     sys.exit(1)
 
 
